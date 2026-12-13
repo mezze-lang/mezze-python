@@ -1,6 +1,6 @@
 [package]
 name    = "mezze-python"
-version = "0.7.0"
+version = "0.8.0"
 
 # Two library entry points, both re-exported to consumers via the
 # package's snake_case module name `mezze_python`:
@@ -13,26 +13,68 @@ version = "0.7.0"
 
 # ─── polyglot provider ────────────────────────────────────────────
 #
-# Declares this package as the `python` polyglot provider.
-# `mez sync` picks the install template up when a user project has
-# `[polyglot.python]` with pip specifiers. `graalpy` is expected on
-# PATH — Phase 6 ships a bundled toolchain graalpy; today the
-# developer wires PATH to `interpreter/build/graalpy-venv/venv/bin`
-# (see the mezze-polyglot Justfile). `{dest}` expands to
-# `runtime_dir` under the user project's root; `{prefix}` (the
-# provider package's on-disk location) is unused by this template
-# but still substituted by `mez sync`.
+# Declares this package as the `python` polyglot provider. mez knows NO
+# language: everything it does for Python is declared here (mez >= the release
+# with the provider-declared contract; see its `ProviderSection` docs).
 #
-# `-j1` + `-Dblas=none -Dlapack=none` are documented graalpy-venv
-# bootstrap knobs — parallel builds of NumPy's AVX2 dispatch OOM
-# under graalpy, and BLAS/LAPACK stubs keep the install
-# self-contained. `--no-cache-dir` avoids sharing wheels with a
-# host CPython.
+# `install` runs when a user project has `[polyglot.python] packages`. It runs
+# `{launcher.graalpy}` — the launcher declared below, which `mez sync` writes
+# beside the project's merged dependency jar — so no `graalpy` on PATH is
+# needed. `{dest}` expands to `runtime_dir` under the user project's root.
+#
+# `-j1` + `-Dblas=none -Dlapack=none` are documented graalpy-venv bootstrap
+# knobs — parallel builds of NumPy's AVX2 dispatch OOM under graalpy, and
+# BLAS/LAPACK stubs keep the install self-contained. `--no-cache-dir` avoids
+# sharing wheels with a host CPython.
+#
+# `keep_context_on`: a module that loaded a native C extension (numpy's
+# `_multiarray_umath`) cannot be re-loaded into a second context of the same
+# process on macOS (GraalPy would have to patch the Mach-O), so `mez dev` keeps
+# ONE context across reloads there. On Linux/Windows each reload gets a fresh one.
+#
+# `native_runtime_compilation = false`: GraalPy 25.0.3 reaches ~300 JDK methods
+# on native-image's runtime-compilation blocklist; a full native build with
+# Truffle's runtime JIT on aborts ("compilation blocklist violations"), so
+# such builds run Truffle interpreter-only.
 [polyglot.provider]
 language    = "python"
-install     = "{graalpy} -m pip install --disable-pip-version-check --no-cache-dir --config-settings=setup-args=-Dblas=none --config-settings=setup-args=-Dlapack=none --config-settings=compile-args=-j1 --target {dest} {packages}"
+install     = "{launcher.graalpy} -m pip install --disable-pip-version-check --no-cache-dir --config-settings=setup-args=-Dblas=none --config-settings=setup-args=-Dlapack=none --config-settings=compile-args=-j1 --target {dest} {packages}"
 runtime_env = "PYTHONPATH"
 runtime_dir = ".deps/python"
+keep_context_on = ["macos"]
+native_runtime_compilation = false
+
+# `bin/graalpy`: java + the runtime jar + the merged jar, running GraalPy's
+# launcher. `--python.Executable={self}` makes `sys.executable` the launcher
+# itself — a file that exists and runs — so pip's console-script shebangs and
+# the subprocesses Meson starts (a numpy source build) work.
+[polyglot.provider.launchers.graalpy]
+main = "com.oracle.graal.python.shell.GraalPythonMain"
+self = "--python.Executable={self}"
+
+# Set on every Python context. The Java POSIX backend keeps embedded GraalPy
+# off host libc — required inside the same JVM as Mezze without a POSIX
+# resource lib set up. A user's `[polyglot.python.options]` wins over these.
+[polyglot.provider.options]
+"python.PosixModuleBackend"       = "java"
+"python.WarnExperimentalFeatures" = "false"
+
+# Set only when `runtime_dir` exists: GraalPy imports what `install` put there.
+[polyglot.provider.options_if_installed]
+"python.PythonPath" = "{runtime_dir}"
+
+# A non-interactive Python source evaluates to its MODULE when the final
+# expression is None — so `eval("None")` came back as a module. Evaluate the
+# expression as an assignment and read the binding back: the true value for
+# every result shape, None included.
+[polyglot.provider.eval]
+wrap   = "__mezze_eval_result__ = ({source})"
+result = "__mezze_eval_result__"
+
+# What a failing install's stderr says → the one-line remedy `mez sync` shows.
+[polyglot.provider.install_hints]
+"No module named pip"       = "This GraalVM's Python ships without pip (nixpkgs does this). Run `graalpy -m ensurepip` once, then `mez sync` again."
+"No module named ensurepip" = "This Python has neither pip nor ensurepip — install a Python distribution that bundles pip, or point the provider's prefix at one."
 
 # ─── Maven coordinates ─────────────────────────────────────────────
 #
